@@ -2,74 +2,58 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-import logging
-import sys
-from typing import Any
+from homeassistant.config_entries import (
+    SIGNAL_CONFIG_ENTRY_CHANGED,
+    ConfigEntry,
+    ConfigEntryChange,
+    ConfigEntryState,
+)
+from homeassistant.const import CONF_DEVICE_ID
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-import deebot_client.hardware as deebot_hardware
-from deebot_client.device import Device
+from .const import CONF_ECOVACS_ENTRY_ID, PLATFORMS
+from .controller import Neo2Controller, generate_client_device_id
 
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.components.ecovacs.controller import EcovacsController
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
-
-from . import q287s6_app, q287s6_profile
-from .const import CONF_DEVICE_DID, DOMAIN, PLATFORMS, SUPPORTED_DEVICE_CLASS
-
-_LOGGER = logging.getLogger(__name__)
+__all__ = ["Neo2Controller"]
 
 
-def _patch_deebot_client() -> None:
-    """Expose q287s6 support to deebot_client before devices initialize."""
-    sys.modules.setdefault("deebot_client.commands.json.q287s6_app", q287s6_app)
-    sys.modules.setdefault("deebot_client.hardware.q287s6", q287s6_profile)
-    if not_found := getattr(deebot_hardware, "_NOT_FOUND", None):
-        not_found.discard(SUPPORTED_DEVICE_CLASS)
-
-
-class Neo2Controller(EcovacsController):
-    """Official Ecovacs controller with q287s6 registration and filtering."""
-
-    def __init__(self, hass: HomeAssistant, config: Mapping[str, Any]) -> None:
-        super().__init__(hass, config)
-        self._config = config
-
-    async def initialize(self) -> None:
-        """Register q287s6, then run the official Ecovacs controller setup."""
-        _patch_deebot_client()
-        await super().initialize()
-
-        selected_did = self._config.get(CONF_DEVICE_DID)
-        selected_devices: list[Device] = []
-        for device in self._devices:
-            if device.device_info.get("class") == SUPPORTED_DEVICE_CLASS and (
-                selected_did is None or device.device_info.get("did") == selected_did
-            ):
-                selected_devices.append(device)
-            else:
-                await device.teardown()
-
-        self._devices = selected_devices
-        if not self._devices:
-            raise ConfigEntryNotReady("No selected q287s6 device found")
-
-        _LOGGER.debug("Initialized %s q287s6 device(s)", len(self._devices))
-
-
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Set up DEEBOT NEO 2 from a config entry."""
-    controller = Neo2Controller(hass, entry.data)
+    if ecovacs_entry_id := entry.data.get(CONF_ECOVACS_ENTRY_ID):
+
+        @callback
+        def _async_ecovacs_entry_changed(
+            change: ConfigEntryChange, changed: ConfigEntry
+        ) -> None:
+            # The shared login and MQTT connection close when the Ecovacs
+            # entry unloads; reload so setup waits for it to be loaded again.
+            if changed.entry_id == ecovacs_entry_id and (
+                change is ConfigEntryChange.REMOVED
+                or changed.state is not ConfigEntryState.LOADED
+            ):
+                hass.config_entries.async_schedule_reload(entry.entry_id)
+
+        entry.async_on_unload(
+            async_dispatcher_connect(
+                hass, SIGNAL_CONFIG_ENTRY_CHANGED, _async_ecovacs_entry_changed
+            )
+        )
+    elif CONF_DEVICE_ID not in entry.data:
+        # Entries from 0.1.x had no stable client ID; a new one may need
+        # email verification, which surfaces as a reauth flow.
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_DEVICE_ID: generate_client_device_id()}
+        )
+
+    controller = Neo2Controller(hass, entry)
+    # Also runs when setup fails, so a partial connection is closed.
+    entry.async_on_unload(controller.teardown)
     await controller.initialize()
     entry.runtime_data = controller
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Unload a config entry."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    controller: Neo2Controller = entry.runtime_data
-    await controller.teardown()
-    return unload_ok
+    await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
